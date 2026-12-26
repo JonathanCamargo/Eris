@@ -748,6 +748,129 @@ firmware.
 
 ---
 
+## 21. WiFi transport (ESP32): one socket thread, routing at frame boundaries
+
+`eriscommon/src/modules/wifi_transport.{h,cpp}` puts the Eris link on WiFi:
+a web page plus WebSocket on port 80 and raw TCP on 5000. `ErisESP32Web` is the
+reference flavor. These design rules are easy to break in a later edit:
+
+- **Only the `WiFiTransport` thread touches sockets.** The `Stream` handed to
+  `Packet` and `SerialCommand` writes to a TX ring and reads from an RX ring;
+  the network thread drains and fills them. Arduino's `WiFiClient` is not safe
+  to use from the streaming thread and the command thread at once: `connected()`,
+  the RX buffer and `stop()` all race. Do not "optimise" by writing to the
+  socket directly from `write()`.
+- **Route per frame, not per byte.** The output destination (network or USB) is
+  latched at a frame boundary: `0x00` ends a COBS packet, and `\n` ends an
+  ASCII line **only in ASCII mode**. COBS removes `0x00` and nothing else, so
+  `0x0A` is an ordinary byte inside a binary packet; the first version treated
+  it as a boundary and could split a packet between USB and the network.
+- **Every client change restarts the queue on a frame boundary.** Connect,
+  replace and disconnect all clear the TX ring and bump a generation counter
+  (`s_gen`) in one critical section. A writer latches the generation at the
+  start of each frame and stops pushing once it changes, so the tail of a
+  frame whose head went to a departed client is dropped, never handed to the
+  next one. The host tests caught the first version queueing that tail. A
+  per-client "skip to the next boundary" flag was considered and rejected: a
+  reconnecting script would lose its first `DESC` line.
+- **Back-pressure, don't drop. But never sleep where sleeping is illegal.**
+  Same reason as BLE (§12): a dropped byte corrupts COBS. The writer yields
+  while the ring is full. Some command handlers raise errors inside
+  `ERIS_CRITICAL`, so the writer checks `xPortCanYield()` and drops rather
+  than calling `vTaskDelay` inside a critical section, which would abort.
+  After `ERIS_WIFI_STALL_MS` without progress the link is latched as stalled
+  and later writers drop immediately until the ring drains to half; otherwise
+  *every* packet would wait the full timeout and the streaming thread would
+  effectively stop.
+- **A writer that blocks mid-packet needs a lock that sleeps.** `Packet` used to
+  guard `start()`..`send()` with a busy-wait flag. With WiFi back-pressure the
+  holder sleeps mid-packet, and if a higher-priority thread (streaming, +3)
+  then spun in `start()` while the command thread (+2) held the flag, the
+  holder never ran again: core 1 locked up. `Packet::start()` now test-and-sets
+  under `ERIS_CRITICAL` and waiters `eris_sleep_ms(1)`. It also cleared `size`
+  before taking the lock, wiping another thread's half-built packet. Any
+  shared-resource lock in Eris must let the holder run.
+- **Cross-site WebSockets.** Browsers let any site open `ws://` to a LAN
+  address, so the upgrade checks `Origin` against `Host` and requires `Host`
+  to be the board's IP or `<hostname>[.local]` (stops DNS rebinding). No
+  `Origin` = not a browser = allowed. A replaced page is closed with code 4000
+  and does not auto-reconnect, or two tabs would evict each other forever.
+- **The literal `#include <WiFi.h>` in the sketch is mandatory** (§16). The
+  module is guarded on `__has_include(<WiFi.h>)`, so without that include it
+  compiles to nothing and `useWiFi()` only prints a warning. Libraries the
+  module includes once the guard is true (Network, ESPmDNS) are found by the
+  builder's recursive scan. `<ESPmDNS.h>` in the sketch enables `.local`.
+- **pyserial `socket://` is unusable for Eris.** Its `in_waiting` returns 0 or 1
+  (whether the socket is readable), not a byte count. The driver reads
+  `read(in_waiting)`, so it crawled one byte per poll and `DESC` timed out.
+  Use `drivers/python/eris/tcpport.py`.
+- **Browsers open speculative sockets** that never send a request. HTTP is
+  parsed incrementally across up to 3 slots with a 3 s timeout, not with a
+  blocking read that would stall the TX drain.
+
+Verification without hardware: `eriscommon/extras/host_tests/wifi_transport`
+compiles the real `.cpp` on a PC against in-memory sockets and covers HTTP,
+the WebSocket handshake (RFC 6455 test vector), framing, ping, close, TCP,
+fallback and routing (including 0x0A inside binary packets), clients joining
+mid-frame, stall latching, origin rules, the replace close code and command
+source locking. `tools/webui_mock.py` serves the real page from
+`wifi_webui.h` against a fake device, for working on the page or the driver.
+
+---
+
+## 22. Protocol 2 (VER, CRC, STATS, params, TSYNC): bugs that were hiding
+
+Adding the protocol-2 commands (doc/COMMANDS.md) turned up problems that had
+been there all along, invisible because nothing exercised them:
+
+- **Packet's lock compiled to nothing.** `while (this->lock) {}` on a
+  non-volatile member is an empty loop the compiler may assume terminates,
+  so it removed it: the lock never locked. That is why `DESC` worked at all --
+  `Describe()` runs `Stream()`, which opens a DATA packet, and each schema line
+  opens a TEXT packet *inside* it on the same thread. A correct lock would have
+  deadlocked there. `Packet::start()` is now a real test-and-set that waiters
+  sleep on (§21), **re-entrant for the owning thread** (`eris_thread_self()`),
+  and `send()` skips the emptied outer packet. `start()` also used to clear
+  `size` *before* taking the lock, wiping another thread's packet.
+  Lesson: a lock you have never seen block has not been tested.
+- **`Packet::append()` had no bounds check.** Enough features x samples ran
+  past the 1 KB static buffer. It now stops at capacity (keeping 2 bytes for
+  the CRC) and counts the overflow (`STATS sys pkt_overflow=`).
+- **`eris_streaming.h` had `#ifndef` without `#define`.** Every flavor
+  included it once; the first file to include it twice (`eris_features.h`) hit a
+  redefinition error.
+- **The reference sine was 0.01 Hz, not 1 Hz.** `sin(2*pi*FREQ*idx/1e4)` with
+  a 10 ms step has a 100 s period. Now a phase accumulator at `sine.freq`.
+- **Boot-time ASCII poisons the first binary reply.** A board that booted in
+  ASCII (`bootDefaults(..., true)`) still has text in flight when `S_MODE BIN`
+  lands. Text has no 0x00, so it sits in the host's receive buffer and is
+  glued onto the front of the next COBS frame -- the `VER` reply -- which then
+  fails to decode and the driver concludes "protocol 1". The old driver
+  happened to wipe its buffer during init. Now `_discard_input()` clears the
+  buffer, a failed frame is retried from after its last `\n`, and `VER` is
+  asked twice. Caught only by the end-to-end run over real TCP: the in-process
+  tests had the mock idle until `S_ON`; a test now reproduces it.
+- **MSVC caps one string-literal piece at ~16 KB** (C2026); GCC does not. The
+  web page is several concatenated raw-string pieces; `tools/webui_mock.py
+  read_page()` joins them. Keep each piece under 16 KB when editing the page.
+- **Headless Chrome's `--virtual-time-budget` does not wait for WebSockets.**
+  A screenshot taken that way shows the page "offline" although the socket
+  opened. Use `--timeout=<ms>` (real time) for pages that talk to a socket.
+- **`SerialCommand` commands are at most 8 characters and lines 64.** Command
+  names were chosen to fit (`PDESC`, `TSYNC`, `S_CRC`); parameter names are
+  capped at 23 so `SET <name> <value>` fits.
+- **First registered command wins.** Universal commands that a flavor may
+  already define (`HELLO`) are registered *after* `registerCommands()`.
+- **Floats in `snprintf`:** several Arduino cores link a printf without `%f`.
+  STATS and PDESC format numbers with integer arithmetic.
+
+Verification: `extras/host_tests/core` (Packet CRC/lock/bounds, params),
+`extras/host_tests/wifi_transport` (+ token and setup modes),
+`drivers/python/tests` (driver, recorder, LSL, smoke checks against the mock),
+all in CI. None of it replaces `tools/smoke_test.py` on a real board.
+
+---
+
 ## Principles (the short version)
 
 1. **No magic numbers for stacks.** Use `ERIS_STACK_*`; remember the value means

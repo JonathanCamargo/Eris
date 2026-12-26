@@ -18,10 +18,20 @@ This document is the union of commands across all active flavors. Not every flav
 | `S_MODE BIN` | Stream the COBS binary protocol. What the Python driver uses; the default unless a flavor calls `SerialCom::bootDefaults(..., true)`. | `S_MODE BIN` |
 | `S_MODE` | Report the current mode. | `S_MODE` |
 | `DESC` | Firmware describes its own wire format for the features `S_F` selected. One TEXT packet per feature, then `DESC END`. | `DESC` |
-| `S_TIME` | Reset `t0` so subsequent timestamps are zero-based. Some flavors use `TIME0` instead. | `S_TIME` |
+| `WIFI` | ESP32 builds using the WiFi transport: one TEXT packet with mode, address, RSSI, connected clients, dropped bytes, and whether a token / OTA / setup mode is active. Raises a command error elsewhere. | `WIFI` |
+| `WIFI FORGET` | Erase the network saved by the setup page (`useWiFiSetup`); takes effect at the next boot. | `WIFI FORGET` |
+| `S_TIME` | Reset `t0` so subsequent timestamps are zero-based. `TIME0` is the same command (legacy name used by the ROS nodes). | `S_TIME` |
 | `ON` / `OFF` | LED on/off. | `ON` |
 | `START` / `KILL` | Start / stop sensor threads. *Experimental, not implemented in all flavors.* | `START` |
-| `HELLO [name]` | Echo (used as a liveness check; only some flavors). | `HELLO world` |
+| `HELLO [text]` | Liveness check: replies `HELLO [text]` as a TEXT packet. Every flavor (a flavor's own `HELLO`, as in ErisServoHand, takes precedence). | `HELLO world` |
+| `VER` | What the firmware speaks: `VER proto=2 crc=1 stats=1 params=<n> tsync=1 wifi=<0/1> fw=<firmware>`. No reply = protocol 1 (older firmware). | `VER` |
+| `HELP` | Every registered command, then (flavors using `ERIS_FEATURE_TABLE`) the `S_F` feature names, then `HELP END`. | `HELP` |
+| `S_CRC ON\|OFF` | Append a CRC-16 to every packet, so a corrupted byte is detected instead of decoding as a wrong sample. Off at boot. The reply (`S_CRC ON`/`S_CRC OFF`) already uses the new setting. | `S_CRC ON` |
+| `STATS [RESET]` | Health report: per sensor rate, jitter, late ticks, dropped samples, free stack; heap and packet overflows. `RESET` starts a new rate window. See below. | `STATS` |
+| `PDESC` | List the runtime parameters the firmware registered. See below. | `PDESC` |
+| `SET <name> <value>` | Set a parameter (range-checked on the board). Replies `SET <name> <value now in effect>`. | `SET sine.freq 2.5` |
+| `GET <name>` | Read a parameter. Replies `GET <name> <value>`. | `GET sine.amp` |
+| `TSYNC <id>` | Clock-sync probe: replies `TSYNC <id> <ms since t0>` (µs resolution). The Python driver's `sync_clock()` uses it to map board time onto a host clock. | `TSYNC 7` |
 
 ## Streaming features
 
@@ -48,6 +58,56 @@ order, as the data itself — so it cannot drift from the bytes on the wire.
 A feature whose sample type has no `ERIS_DESCRIBE` block reports
 `UNDESCRIBED`; the host then needs an explicit `format=`. See
 `eriscommon/src/eris_descriptor.h`.
+
+## Protocol 2: versions, CRC, health, parameters, clock sync
+
+Firmware built with eriscommon from 2026-12 answers `VER` with `proto=2`. A
+host should send `VER` first and treat no reply as protocol 1; the Python
+driver does exactly that, so it works with old and new boards.
+
+**CRC** (`S_CRC ON`). Each packet's decoded bytes (type byte + body) get a
+CRC-16/CCITT-FALSE (poly `0x1021`, init `0xFFFF`, check value `0x29B1` for
+`"123456789"`) appended little-endian, *before* COBS framing. COBS finds packet
+boundaries but cannot detect a changed byte inside a packet; on a noisy USB or
+BLE link that is a silently wrong sample. The driver turns it on by default
+(`Eris(..., crc=True)`) and counts and drops packets that fail
+(`e.crc_errors`). The web page turns it off: TCP already checksums.
+
+**Health** (`STATS`):
+
+```
+STATS sys up=12.3s heap=201344 minheap=190112 pkt_overflow=0 crc=1
+STATS ADC rate=100.0 jitter=0.12ms late=0 dropped=0 stack=1844
+STATS SINE stack=2010
+STATS CMD stack=2210
+STATS STREAM stack=1990
+STATS END
+```
+
+`rate` is samples/s since boot or `STATS RESET`; `jitter` the worst deviation
+from the period; `late` ticks that started over a period late; `dropped`
+samples the buffer threw away because nobody fetched them (lifetime count);
+`stack` the least free stack ever seen for that thread, in bytes (`-1` where
+the RTOS can't tell); `heap` is ESP32-only (`-1` elsewhere). Every
+`ERIS_SENSOR` registers itself; hand-written threads opt in with
+`ErisStats::addThread()` (see `eris_stats.h`).
+
+**Parameters** (`PDESC` / `SET` / `GET`):
+
+```
+PDESC sine.freq:f32:0.01:50:Hz:1
+PDESC sine.amp:f32:0:10::3.3
+PDESC led:bool:0:1::0
+PDESC END
+```
+
+`name:type:min:max:units:value`, types `f32 i32 bool`. A flavor registers a
+variable once (`ErisParams::addFloat/addInt/addBool`, see `eris_params.h`) and
+gets range checking, the web page's sliders and the driver's
+`e.set()`/`e.get()` for free. The reference sine registers `sine.freq` and
+`sine.amp` in every flavor that uses it.
+
+**Clock sync** (`TSYNC`): see `Eris.sync_clock()` in the Python driver.
 
 ## ASCII mode
 
@@ -80,6 +140,11 @@ Flavors that include `eris_sd.h` and a `sdcard.cpp` add:
 |---------|---------|
 | `SD_REC <name>` | Start recording with trial name `<name>`. Files are written under `<name>/` per buffer (e.g. `<name>/fsr.bin`). |
 | `SD_NREC` | Stop recording. |
+
+Each new file starts with one text line, the same schema `DESC` reports:
+`#ERIS DESC <feature> timestamp:f32:t,...`, then fixed-size records (the raw
+struct followed by `\r\n`). `eris.recorder.read_sd_file(path)` in the Python
+driver decodes it with no struct definition on the host.
 
 ## Servo commands (`ErisServo`, `ErisServoHand`, `ErisServoINA`)
 
@@ -162,9 +227,13 @@ README for how to tune `SGTHRS`.
 
 ## How to discover what a flavor supports
 
+Ask the board: `HELP` lists every registered command (and, for flavors using
+`ERIS_FEATURE_TABLE`, the `S_F` feature names); `PDESC` lists its parameters.
+From the source:
+
 ```bash
 grep '"' Firmware/Flavors/<Flavor>/serialcommand.cpp | grep addCommand
-grep '"' Firmware/Flavors/<Flavor>/streaming.cpp     | grep strncmp
+grep '"' Firmware/Flavors/<Flavor>/streaming.cpp     | grep -E 'strncmp|ERIS_FEATURE'
 ```
 
 That dump is authoritative; this document is a curated overview.
