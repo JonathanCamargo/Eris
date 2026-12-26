@@ -1,9 +1,18 @@
-name: compile
+name: ci
 
-# Builds representative flavors on every push/PR so the class of bug that went
-# unnoticed while there was no CI -- undefined symbols that only linked because
-# --gc-sections dropped the caller, and per-board include breakage -- fails here
-# instead of on someone's bench.
+# Everything that can be checked without hardware, on every push/PR:
+#   firmware   representative flavors on every RTOS/board family Eris supports
+#   host-tests eriscommon's WiFi transport and Packet/params, compiled on Linux
+#              against stub headers (extras/host_tests)
+#   python     the driver, recorder, LSL bridge and smoke-test checks against
+#              the mock device (drivers/python/tests)
+#   drift      informational
+#
+# Hardware is still needed for the last mile: tools/smoke_test.py on a board.
+#
+# SETUP (once): eriscommon lives in the separate Robiolab/ArduinoLibraries
+# repo. Add a repository secret ARDUINO_LIBS_TOKEN = a fine-grained token with
+# read access to that repo (Settings > Secrets and variables > Actions).
 
 on:
   push:
@@ -11,63 +20,70 @@ on:
   pull_request:
   workflow_dispatch:
 
+env:
+  LIBS_REPO: Robiolab/ArduinoLibraries
+
 jobs:
-  build:
+  firmware:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         include:
           # --- ESP32 (FreeRTOS from the core) ---
-          - flavor: ErisESP32
-            fqbn: esp32:esp32:esp32
-            platform: esp32:esp32
-            index: https://espressif.github.io/arduino-esp32/package_esp32_index.json
-          - flavor: ErisServoDriver
-            fqbn: esp32:esp32:esp32
-            platform: esp32:esp32
-            index: https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          - {flavor: ErisESP32Web, fqbn: "esp32:esp32:esp32", platform: "esp32:esp32", index: "https://espressif.github.io/arduino-esp32/package_esp32_index.json"}
+          - {flavor: ErisESP32Web, fqbn: "esp32:esp32:XIAO_ESP32S3", platform: "esp32:esp32", index: "https://espressif.github.io/arduino-esp32/package_esp32_index.json"}
+          # every WiFi option on: setup mode, token, OTA
+          - {flavor: ErisESP32Web, fqbn: "esp32:esp32:esp32", platform: "esp32:esp32", index: "https://espressif.github.io/arduino-esp32/package_esp32_index.json", secrets: all}
+          - {flavor: ErisESP32, fqbn: "esp32:esp32:esp32", platform: "esp32:esp32", index: "https://espressif.github.io/arduino-esp32/package_esp32_index.json"}
+          - {flavor: ErisServoDriver, fqbn: "esp32:esp32:esp32", platform: "esp32:esp32", index: "https://espressif.github.io/arduino-esp32/package_esp32_index.json"}
           # --- Teensy 3.6 (ChibiOS) ---
-          - flavor: ErisServo
-            fqbn: teensy:avr:teensy36
-            platform: teensy:avr
-            index: https://www.pjrc.com/teensy/package_teensy_index.json
-          - flavor: ErisServoDriver
-            fqbn: teensy:avr:teensy36
-            platform: teensy:avr
-            index: https://www.pjrc.com/teensy/package_teensy_index.json
+          - {flavor: ErisServo, fqbn: "teensy:avr:teensy36", platform: "teensy:avr", index: "https://www.pjrc.com/teensy/package_teensy_index.json"}
+          - {flavor: ErisMPU, fqbn: "teensy:avr:teensy36", platform: "teensy:avr", index: "https://www.pjrc.com/teensy/package_teensy_index.json"}
+          - {flavor: Eris, fqbn: "teensy:avr:teensy36", platform: "teensy:avr", index: "https://www.pjrc.com/teensy/package_teensy_index.json"}
+          # --- SAMD21 and nRF52 (FreeRTOS) ---
+          - {flavor: ErisMPU, fqbn: "Seeeduino:samd:seeed_XIAO_m0", platform: "Seeeduino:samd", index: "https://files.seeedstudio.com/arduino/package_seeeduino_boards_index.json"}
+          - {flavor: BareMinimal, fqbn: "Seeeduino:nrf52:xiaonRF52840", platform: "Seeeduino:nrf52", index: "https://files.seeedstudio.com/arduino/package_seeeduino_boards_index.json"}
 
-    name: ${{ matrix.flavor }} @ ${{ matrix.fqbn }}
+    name: ${{ matrix.flavor }} @ ${{ matrix.fqbn }}${{ matrix.secrets && ' (all options)' || '' }}
     steps:
       - uses: actions/checkout@v4
 
-      # eriscommon lives in a separate repo. Needs a PAT in secrets with read
-      # access to it; without the secret the job fails early and says so.
+      - name: Check the libraries token
+        env:
+          TOKEN: ${{ secrets.ARDUINO_LIBS_TOKEN }}
+        run: |
+          if [ -z "$TOKEN" ]; then
+            echo "::error::Repository secret ARDUINO_LIBS_TOKEN is not set: it needs read access to $LIBS_REPO (see the comment at the top of this workflow)."
+            exit 1
+          fi
+
+      # The WHOLE library repo becomes the sketchbook's libraries folder, as on
+      # the development machines: Eris needs its modified PacketSerial and
+      # SerialCommand (setStream, command enumeration), not the Library Manager
+      # versions.
       - name: Check out shared Arduino libraries
         uses: actions/checkout@v4
         with:
-          repository: JonathanCamargo/ArduinoLibraries
+          repository: ${{ env.LIBS_REPO }}
           token: ${{ secrets.ARDUINO_LIBS_TOKEN }}
           path: ArduinoLibraries
 
-      - uses: arduino/setup-arduino-cli@v1
+      - uses: arduino/setup-arduino-cli@v2
 
       - name: Install core
         run: |
           arduino-cli config init --additional-urls "${{ matrix.index }}"
           arduino-cli core update-index
           arduino-cli core install "${{ matrix.platform }}"
+          mkdir -p "$HOME/Arduino"
+          ln -s "$GITHUB_WORKSPACE/ArduinoLibraries" "$HOME/Arduino/libraries"
 
-      - name: Install libraries
+      - name: Enable every WiFi option
+        if: matrix.secrets == 'all'
         run: |
-          arduino-cli lib install "PacketSerial" "SerialCommand" "Adafruit PWM Servo Driver Library"
-          # ChRt is only needed by the ChibiOS (Teensy) targets.
-          case "${{ matrix.fqbn }}" in
-            teensy:*) arduino-cli lib install "ChRt" ;;
-          esac
-          # Link the repo-local shared library into the sketchbook.
-          mkdir -p "$HOME/Arduino/libraries"
-          ln -s "$GITHUB_WORKSPACE/ArduinoLibraries/eriscommon" "$HOME/Arduino/libraries/eriscommon"
+          printf '#define ERIS_WIFI_SETUP\n#define ERIS_WIFI_TOKEN "ci-token"\n#define ERIS_OTA_PASS "ci-ota-pass"\n' \
+            > "Firmware/Flavors/${{ matrix.flavor }}/wifi_secrets.h"
 
       - name: Compile
         run: |
@@ -75,6 +91,45 @@ jobs:
             --fqbn "${{ matrix.fqbn }}" \
             --warnings default \
             "Firmware/Flavors/${{ matrix.flavor }}"
+
+  host-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.LIBS_REPO }}
+          token: ${{ secrets.ARDUINO_LIBS_TOKEN }}
+          path: ArduinoLibraries
+      - name: WiFi transport
+        working-directory: ArduinoLibraries/eriscommon/extras/host_tests/wifi_transport
+        run: |
+          g++ -std=c++17 -Wall -DESP32 -Istubs test_wifi_transport.cpp -o t1 && ./t1
+          g++ -std=c++17 -Wall -DESP32 -DMODE_TOKEN -Istubs test_wifi_modes.cpp -o t2 && ./t2
+          g++ -std=c++17 -Wall -DESP32 -DMODE_SETUP -Istubs test_wifi_modes.cpp -o t3 && ./t3
+      - name: Packet and parameters
+        working-directory: ArduinoLibraries/eriscommon/extras/host_tests/core
+        run: g++ -std=c++17 -Wall -Istubs test_core.cpp -o t && ./t
+      - name: Web page script parses
+        run: |
+          python3 - <<'EOF'
+          import re, sys
+          sys.path.insert(0, 'tools')
+          import webui_mock
+          page = webui_mock.read_page('ArduinoLibraries/eriscommon/src/modules/wifi_webui.h')
+          open('page.js', 'w').write(re.search(r'<script>(.*)</script>', page, re.S).group(1))
+          EOF
+          node --check page.js
+
+  python:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install pyserial construct cobs numpy h5py pytest
+      - run: python -m pytest -q drivers/python/tests
 
   drift:
     runs-on: ubuntu-latest
