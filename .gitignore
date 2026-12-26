@@ -31,3 +31,6 @@ Thumbs.db
 
 # Claude / agent state
 /.claude
+
+# WiFi credentials (per-flavor, never committed)
+**/wifi_secrets.h
