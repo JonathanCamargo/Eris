@@ -146,7 +146,19 @@ thread.
 
 ## 3. Register it for streaming
 
-Two edits in `streaming.cpp`, plus a declaration in `streaming.h`.
+**If your flavor's `streaming.cpp` uses `ERIS_FEATURE_TABLE`** (`eris_features.h`;
+ErisESP32Web does), registering is one line in the table, and names are
+matched exactly, so the trap below does not apply:
+
+```c
+ERIS_FEATURE_TABLE(
+    ERIS_FEATURE("SINE",  floatSample_t, SineWave::buffer),
+    ERIS_FEATURE("FORCE", ForceSample_t, Force::buffer)
+)
+```
+
+`HELP` then lists `FORCE` among the features. Otherwise (most flavors today):
+two edits in `streaming.cpp`, plus a declaration in `streaming.h`.
 
 First the stream function:
 
@@ -252,6 +264,32 @@ while True:
 This only works if you did step 1. An undescribed type forces you back to
 passing an explicit `format=`, hand-written to match your struct — and drifting
 from it the first time someone adds a field.
+
+### Is it healthy? — `STATS`
+
+`ERIS_SENSOR` registers your sensor for the health report automatically. Send
+`STATS` (or `e.stats()` in Python, or open the web page's Health panel):
+
+```
+STATS FORCE rate=100.0 jitter=0.08ms late=0 dropped=0 stack=1844
+```
+
+`rate` lower than you asked for, `late` climbing, `dropped` above zero or
+`stack` near zero each point at a specific problem (sample() too slow,
+streaming too slow, stack too small). `python tools/smoke_test.py` checks all of
+them in one go.
+
+### Something to tune? — parameters
+
+A gain, a threshold or a filter cutoff you want to change without reflashing:
+
+```c
+static volatile float gain = 1.0f;
+ErisParams::addFloat("force.gain", &gain, 0.1f, 10.0f, "");   // in start()
+```
+
+Then `SET force.gain 2`, `e.set('force.gain', 2)`, or the slider on the web
+page. Range checking happens on the board. See `eris_params.h`.
 
 ---
 

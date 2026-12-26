@@ -191,9 +191,10 @@ Stack tiers (`ERIS_STACK_*`) and heap/stack behavior differ per RTOS **and** CPU
 **Arduino IDE**
 1. Install board support: Teensyduino · Seeed nRF52 Boards · Seeed SAMD Boards · Arduino SAM (Due).
 2. Install the RTOS library for your target: **ChRt** (Teensy / Due / Nano) or **Seeed Arduino FreeRTOS** (XIAO SAMD21). **nRF52840 needs no RTOS lib** — FreeRTOS ships with the core.
-3. Install the shared library: copy `../ArduinoLibraries/eriscommon` into your Arduino `libraries/` folder, plus **SerialCommand** and **PacketSerial** (Library Manager) and any sensor lib the flavor lists.
+3. Install the shared library: copy `../ArduinoLibraries/eriscommon` into your Arduino `libraries/` folder, plus **SerialCommand** and **PacketSerial** *from `ArduinoLibraries`* (not the Library Manager: Eris needs the modified copies, which add `setStream()` and command listing) and any sensor lib the flavor lists. Simplest: point the sketchbook's `libraries/` folder at the whole `ArduinoLibraries` repo, as CI does.
 4. Open the flavor's `.ino` (e.g. `Firmware/Flavors/Eris/Eris.ino`), select board + port, **Upload**. (Detailed step-by-step is under [Installation](#installation) above.)
-5. **BLE (nRF52 only):** uncomment `#define ERIS_USE_BLE` in the flavor's `configuration.h`; it advertises as `ERIS_BLE_NAME` and moves both data **and** commands onto Bluetooth. See `Firmware/NRF52_PORT_NOTES.md`.
+5. **WiFi (ESP32):** add `#include <WiFi.h>` to the sketch and call `SerialCom::useWiFi(ssid, pass)` (or `useWiFiAP`, or `useWiFiSetup` to pick the network from a phone) before `ERIS_RUN`. The board then serves a live web page on port 80 (plots, parameter controls, health) and the byte stream on TCP 5000 for the Python driver; USB keeps working. Optional access token and firmware updates over WiFi. See `Firmware/Flavors/ErisESP32Web/README.md`.
+6. **BLE (nRF52 only):** uncomment `#define ERIS_USE_BLE` in the flavor's `configuration.h`; it advertises as `ERIS_BLE_NAME` and moves both data **and** commands onto Bluetooth. See `Firmware/NRF52_PORT_NOTES.md`.
 
 **PlatformIO** (Teensy / SAMD21 envs)
 ```bash
@@ -207,13 +208,17 @@ Wired envs: `Eris`, `BareMinimal`, `ErisServo`, `ErisADS1299`, `ErisMPU`, `ErisS
 ```bash
 cd drivers/python && pip install -e .
 ```
-Connect over USB serial, or — for nRF52 BLE builds — over Bluetooth (`drivers/python/eris/bleport.py`). See `drivers/python/README.md`.
+Connect over USB serial, over WiFi for ESP32 builds that call `SerialCom::useWiFi` (`transport='wifi'`), or — for nRF52 BLE builds — over Bluetooth (`drivers/python/eris/bleport.py`). The driver also records self-describing sessions (`eris.recorder`), publishes to Lab Streaming Layer (`eris.lsl`) and sets runtime parameters. See `drivers/python/README.md`.
+
+**Check a board:** `python tools/smoke_test.py --port COM3 --features SINE` connects, streams and checks rate, timestamps, CRC, dropped samples and free stack; exit status 0 = pass. Run it on every board before a release.
+
+**CI** (`.github/workflows/compile.yml`) builds flavors for ESP32, ESP32-S3, Teensy, SAMD21 and nRF52, runs the eriscommon host tests and the Python tests. It needs one repository secret, `ARDUINO_LIBS_TOKEN`, with read access to `Robiolab/ArduinoLibraries`.
 
 ## Flavors
 
 Status legend: ✅ Verified working · 🟡 Updated, awaiting verification · 🟠 Experimental · ⚪ Reference / template
 
-19 active flavors. RTOS is auto-selected per board (Teensy / Due / Nano → ChibiOS;
+20 active flavors. RTOS is auto-selected per board (Teensy / Due / Nano → ChibiOS;
 SAMD21 / nRF52840 → FreeRTOS — see [Supported Targets](#supported-targets)).
 
 | Flavor | Status | Sensor / Purpose | Interface | Target board |
@@ -229,6 +234,7 @@ SAMD21 / nRF52840 → FreeRTOS — see [Supported Targets](#supported-targets)).
 | `ErisAnalog` | 🟡 | Configurable-channel analog EMG | ADC | Teensy |
 | `ErisBiom2` | 🟠 | Biomechanics + on-device feature extraction | Mixed | Teensy |
 | `ErisDCMotor` | 🟠 | DC motor feedback + control | PWM + ADC | Teensy |
+| `ErisESP32Web` | 🟠 | WiFi reference: live web page (plot, CSV, console) + Python over TCP; SineWave + 4 analog | WiFi + ADC | ESP32 / ESP32-S3 |
 | `ErisStepper` | 🟡 | Stepper axis via TMC2209 (G0 G-code, StallGuard hard-stop detection) | STEP/DIR + UART | Teensy / SAMD21 / ESP32 |
 | `ErisFSRCalibrator` | 🟡 | FSR calibration rig: A4988 stepper presses the FSR, HX711 load cell reads true force; streams voltage + force | STEP/DIR + HX711 + ADC | Teensy / SAMD21 / ESP32 |
 | `ErisNextFlex` | 🟠 | EMG (ADS1256, 2-ch) + FSR + ETI | SPI | Teensy |
@@ -351,6 +357,14 @@ Send as ASCII text over serial, terminated with newline:
 | `START` / `KILL` | Start/stop sensor threads |
 | `SD_REC <name>` | Start SD card recording with trial name |
 | `SD_NREC` | Stop SD card recording |
+| `DESC` / `S_MODE` | Self-described wire format / ASCII or binary streaming |
+| `VER` / `HELP` / `HELLO` | Protocol version and capabilities / list commands and features / liveness |
+| `S_CRC ON\|OFF` | Optional CRC-16 on every packet |
+| `STATS` | Health: rate, jitter, dropped samples, free stack, heap |
+| `PDESC` / `SET` / `GET` | Self-describing runtime parameters |
+| `TSYNC <id>` | Clock-sync probe |
+
+Full reference, including protocol 2: [doc/COMMANDS.md](doc/COMMANDS.md).
 
 ### Baud Rate
 
@@ -364,10 +378,9 @@ Send as ASCII text over serial, terminated with newline:
 ```python
 from eris import Eris
 
-# Connect and configure
-e = Eris(features=['FSR', 'SineWave'],
-         format=['FSR2CH', 'float'],
-         port='COM3')
+# Connect and configure (the firmware describes its own format via DESC;
+# pass format=[...] only for old firmware)
+e = Eris(features=['FSR', 'SINE'], port='COM3')
 
 # Start streaming
 e.start()
@@ -389,6 +402,9 @@ e.stop()
 - `drivers/python/Examples/SineWaveROS.py` -- ROS-integrated streaming
 - `drivers/python/Examples/BandwidthTest2.ipynb` -- Interactive bandwidth test
 - `drivers/python/Examples/ROStest.ipynb` -- ROS topic latency measurement
+- `drivers/python/Examples/RecordSession.py` -- record CSV/HDF5 with a session.json
+- `drivers/python/Examples/StreamToLSL.py` -- publish to Lab Streaming Layer
+- `drivers/python/Examples/Params.py`, `Health.py` -- runtime parameters, health report
 
 ## Matlab
 
@@ -414,10 +430,11 @@ The `c/` directory contains a ROS2 package (`mypkg`) with:
 1. Copy `Firmware/Flavors/BareMinimal/` to a new directory
 2. Edit `configuration.h` for your pin assignments, buffer sizes, and sampling rates
 3. Add sensor modules (`.h`/`.cpp`) following the namespace pattern
-4. Register streaming functions in `streaming.cpp`
-5. Add serial commands in `serialcommand.cpp`
-6. Define data types in `customtypes.h`
-7. Use `eris_*` macros from `<eris_rtos.h>` for all RTOS calls (threads, semaphores, critical sections)
+4. Register streaming features in `streaming.cpp` -- with `ERIS_FEATURE_TABLE` (`eris_features.h`) it is one line per feature; see `ErisESP32Web/streaming.cpp`
+5. Expose tunables with `ErisParams::addFloat/addInt/addBool` (`eris_params.h`): they appear in `PDESC`, the web page and `eris.set()`
+6. Add serial commands in `serialcommand.cpp`
+7. Define data types in `customtypes.h`
+8. Use `eris_*` macros from `<eris_rtos.h>` for all RTOS calls (threads, semaphores, critical sections)
 
 All RTOS interactions should go through the abstraction layer — never call ChibiOS or FreeRTOS APIs directly. This ensures your flavor works with either RTOS.
 
